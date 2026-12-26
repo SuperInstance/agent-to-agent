@@ -1,8 +1,10 @@
 # agent-to-agent
 
-> **First Rust implementation of Google's [Agent-to-Agent (A2A) protocol](https://github.com/google/A2A).**
+> In-memory agent cards, signed messages, sessions and routing, in Rust.
 
-A complete, no-std-compatible protocol layer for inter-agent communication — discovery, routing, session management, and authenticated messaging. Pure Rust, zero async runtime dependency, works everywhere.
+Inspired by Google's [Agent-to-Agent (A2A) protocol](https://github.com/google/A2A), but **not an implementation of it**: there is no JSON-RPC, task model, A2A card schema or network transport. Bring your own transport.
+
+The signing format is this crate's own, built on HMAC-SHA256, and has not been audited. It does not check `ttl` or stop replays.
 
 ## What You Get
 
@@ -63,9 +65,7 @@ assert!(msg.verify(b"shared-secret"));
 let targets = router.route(&msg);
 ```
 
-## Protocol Compliance
-
-This crate implements the core A2A protocol primitives:
+## What Is Here
 
 | Concept | Implementation |
 |---------|---------------|
@@ -102,6 +102,8 @@ let mut session = A2ASession::new(
     vec!["orchestrator".into(), "translator".into()],
 );
 
+let mut response = msg.clone();
+std::mem::swap(&mut response.from, &mut response.to);
 session.add_message(msg);
 session.add_message(response);
 
@@ -117,15 +119,19 @@ session.close();
 
 ```toml
 [dependencies]
-agent-to-agent = "0.1"
+agent-to-agent = "0.2"   # see crates.io
 ```
+
+## Version history
+
+See [CHANGELOG.md](CHANGELOG.md).
 
 ## Testing
 
 ```bash
-cargo test    # 54 tests covering all protocol operations
+cargo test
 ```
 
 ## License
 
-MIT OR Apache-2.0
+MIT

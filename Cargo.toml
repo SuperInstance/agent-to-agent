@@ -1,12 +1,13 @@
 [package]
 name = "agent-to-agent"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Google A2A (Agent-to-Agent) protocol implementation in Rust — inter-agent communication, capability discovery, task delegation"
-license = "MIT OR Apache-2.0"
+description = "In-memory agent cards, HMAC-signed messages, sessions and routing. Inspired by A2A; not the A2A protocol."
+license = "MIT"
+exclude = ["AGENT.md", "CLAUDE.md", "memory/"]
 repository = "https://github.com/SuperInstance/agent-to-agent"
-keywords = ["a2a", "agent", "protocol", "google", "ai"]
-categories = ["network-programming", "api-bindings", "data-structures"]
+keywords = ["agent", "messaging", "hmac", "routing", "ai"]
+categories = ["network-programming", "data-structures"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
