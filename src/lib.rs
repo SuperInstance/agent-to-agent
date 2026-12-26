@@ -1,7 +1,8 @@
 //! # agent-to-agent
 //!
-//! Rust implementation of Google's Agent-to-Agent (A2A) protocol —
-//! inter-agent communication, capability discovery, and task delegation.
+//! In-memory agent cards, HMAC-signed messages, sessions and a lookup router.
+//! Inspired by Google's A2A protocol but not an implementation of it: there is
+//! no JSON-RPC, task model, A2A card schema or network transport.
 
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -186,48 +187,70 @@ pub struct A2AMessage {
 }
 
 impl A2AMessage {
-    /// Return a canonical string of the fields that participate in signing.
-    fn signing_payload(&self) -> String {
-        // We exclude `signature` itself from the signed data.
-        format!(
-            "{}|{}|{}|{}|{}|{}",
-            self.id,
-            self.from,
-            self.to,
-            serde_json::to_string(&self.message_type).unwrap_or_default(),
-            serde_json::to_string(&self.payload).unwrap_or_default(),
-            self.timestamp,
-        )
+    /// The bytes that are signed: every field except `signature`, each
+    /// value tagged with its type and length, object keys sorted.
+    fn signing_payload(&self) -> Vec<u8> {
+        let unsigned = A2AMessage {
+            signature: None,
+            ..self.clone()
+        };
+        // Serialising these types cannot fail: all map keys are strings.
+        let value = serde_json::to_value(unsigned).expect("message serialises");
+        let mut out = b"agent-to-agent/v2".to_vec();
+        encode(&value, &mut out);
+        out
+    }
+
+    fn mac(&self, key: &[u8]) -> HmacSha256 {
+        let mut mac = HmacSha256::new_from_slice(key).expect("HMAC takes any key length");
+        mac.update(&self.signing_payload());
+        mac
     }
 
     /// Sign this message in-place with an HMAC-SHA256 key.
     pub fn sign(&mut self, key: &[u8]) {
-        let data = self.signing_payload();
-        let mut mac = HmacSha256::new_from_slice(key).expect("HMAC key error");
-        mac.update(data.as_bytes());
-        self.signature = Some(hex::encode(mac.finalize().into_bytes()));
+        self.signature = Some(hex::encode(self.mac(key).finalize().into_bytes()));
     }
 
-    /// Verify the HMAC signature on this message.
+    /// Verify the HMAC signature, in constant time.
+    ///
+    /// This does not check `ttl` or reject replays.
     pub fn verify(&self, key: &[u8]) -> bool {
-        let sig = match &self.signature {
-            Some(s) => s.clone(),
-            None => return false,
-        };
-        let data = self.signing_payload();
-        let mut mac = HmacSha256::new_from_slice(key).expect("HMAC key error");
-        mac.update(data.as_bytes());
-        let expected = hex::encode(mac.finalize().into_bytes());
-        let sig_bytes = hex::decode(&sig).unwrap_or_default();
-        let expected_bytes = hex::decode(&expected).unwrap_or_default();
-        if sig_bytes.len() != expected_bytes.len() {
+        let Some(sig) = self.signature.as_deref().and_then(|s| hex::decode(s).ok()) else {
             return false;
+        };
+        self.mac(key).verify_slice(&sig).is_ok()
+    }
+}
+
+/// Length-prefixed encoding; two different values never give the same bytes.
+fn encode(value: &serde_json::Value, out: &mut Vec<u8>) {
+    use serde_json::Value;
+    fn text(tag: u8, s: &str, out: &mut Vec<u8>) {
+        out.push(tag);
+        out.extend((s.len() as u64).to_be_bytes());
+        out.extend(s.as_bytes());
+    }
+    match value {
+        Value::Null => out.push(b'n'),
+        Value::Bool(b) => out.extend([b'b', u8::from(*b)]),
+        Value::Number(n) => text(b'd', &n.to_string(), out),
+        Value::String(s) => text(b's', s, out),
+        Value::Array(items) => {
+            out.push(b'a');
+            out.extend((items.len() as u64).to_be_bytes());
+            items.iter().for_each(|v| encode(v, out));
         }
-        let mut acc: u8 = 0;
-        for (a, b) in sig_bytes.iter().zip(expected_bytes.iter()) {
-            acc |= a ^ b;
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            out.push(b'o');
+            out.extend((keys.len() as u64).to_be_bytes());
+            for k in keys {
+                text(b's', k, out);
+                encode(&map[k], out);
+            }
         }
-        acc == 0
     }
 }
 
@@ -268,12 +291,17 @@ impl A2ASession {
         }
     }
 
-    /// Append a message to the session history.
-    pub fn add_message(&mut self, message: A2AMessage) {
+    /// Append a message to the session history. A closed or failed session
+    /// takes no more messages and returns `false`.
+    pub fn add_message(&mut self, message: A2AMessage) -> bool {
+        if !self.is_active() {
+            return false;
+        }
         self.messages.push(message);
         if self.state == SessionState::Idle {
             self.state = SessionState::Active;
         }
+        true
     }
 
     /// Return the full message history.
@@ -308,9 +336,9 @@ impl A2ARouter {
         Self::default()
     }
 
-    /// Register an agent by its card.
-    pub fn register_agent(&mut self, card: AgentCard) {
-        self.agents.insert(card.id.clone(), card);
+    /// Register an agent by its card. Returns the card it replaced, if any.
+    pub fn register_agent(&mut self, card: AgentCard) -> Option<AgentCard> {
+        self.agents.insert(card.id.clone(), card)
     }
 
     /// Remove an agent and all its topic subscriptions.
@@ -324,10 +352,10 @@ impl A2ARouter {
     /// Subscribe an agent to a set of topics.
     pub fn subscribe(&mut self, agent_id: &str, topics: &[String]) {
         for topic in topics {
-            self.routes
-                .entry(topic.clone())
-                .or_default()
-                .push(agent_id.to_string());
+            let subs = self.routes.entry(topic.clone()).or_default();
+            if !subs.iter().any(|s| s == agent_id) {
+                subs.push(agent_id.to_string());
+            }
         }
     }
 
@@ -1066,5 +1094,97 @@ mod tests {
         let json = serde_json::to_string(&msg).unwrap();
         let back: A2AMessage = serde_json::from_str(&json).unwrap();
         assert!(back.verify(key));
+    }
+}
+
+#[cfg(test)]
+mod repair_tests {
+    use super::*;
+
+    fn msg(meta: &[(&str, &str)]) -> A2AMessage {
+        A2AMessage {
+            id: "1".into(),
+            from: "a".into(),
+            to: "b".into(),
+            message_type: A2AMessageType::Heartbeat,
+            payload: A2APayload::Text("t".into()),
+            metadata: meta
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            timestamp: 5,
+            ttl: Some(9),
+            signature: None,
+        }
+    }
+
+    #[test]
+    fn every_field_is_signed_without_ambiguity() {
+        let mut m = msg(&[("role", "user")]);
+        m.sign(b"k");
+        let mut t = m.clone();
+        t.metadata.insert("role".into(), "admin".into());
+        assert!(!t.verify(b"k"), "metadata");
+        let mut t = m.clone();
+        t.ttl = None;
+        assert!(!t.verify(b"k"), "ttl");
+        let mut a = msg(&[]);
+        a.from = "a|b".into();
+        a.to = "c".into();
+        a.sign(b"k");
+        let mut b = a.clone();
+        b.from = "a".into();
+        b.to = "b|c".into();
+        assert!(!b.verify(b"k"), "separator");
+    }
+
+    #[test]
+    fn signature_survives_json_round_trip() {
+        let pairs = [
+            ("a", "1"),
+            ("b", "2"),
+            ("c", "3"),
+            ("d", "4"),
+            ("e", "5"),
+            ("f", "6"),
+        ];
+        let meta: HashMap<String, String> = msg(&pairs).metadata;
+        let card = AgentCard {
+            id: "x".into(),
+            name: "x".into(),
+            version: "1".into(),
+            description: String::new(),
+            capabilities: vec![],
+            protocols: vec![],
+            endpoints: vec![],
+            authentication: None,
+            metadata: meta,
+        };
+        for _ in 0..50 {
+            let mut m = msg(&pairs);
+            m.message_type = A2AMessageType::Advertise(card.clone());
+            m.sign(b"k");
+            let back: A2AMessage =
+                serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+            assert!(back.verify(b"k"));
+        }
+    }
+
+    #[test]
+    fn subscribing_twice_delivers_once() {
+        let mut r = A2ARouter::new();
+        r.subscribe("a", &["t".into(), "t".into()]);
+        r.subscribe("a", &["t".into()]);
+        let mut m = msg(&[]);
+        m.to = "t".into();
+        assert_eq!(r.route(&m), vec!["a"]);
+    }
+
+    #[test]
+    fn closed_session_takes_no_messages() {
+        let mut s = A2ASession::new("s".into(), vec![]);
+        s.close();
+        s.add_message(msg(&[]));
+        assert!(s.history().is_empty());
     }
 }
